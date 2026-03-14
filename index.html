@@ -1,0 +1,788 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Hue Hunt - Free HTML5 Game</title>
+  <meta name="description" content="Play Hue Hunt - Tap to shoot targets matching the current color as the palette shifts subtly over time.">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Hue Hunt - Free HTML5 Game">
+  <meta property="og:description" content="Tap to pop bubbles matching the color + icon prompt before they reach the center!">
+  <meta property="og:url" content="https://balinti.github.io/hue-hunt/">
+  <meta property="og:image" content="https://balinti.github.io/hue-hunt/og-image.png">
+  <meta name="theme-color" content="#0d0d1a">
+  <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-4099346100621490" crossorigin="anonymous"></script>
+  <style>
+    *{margin:0;padding:0;box-sizing:border-box}
+    html,body{width:100%;height:100%;background:#0d0d1a;overflow:hidden;font-family:'Segoe UI',system-ui,sans-serif}
+    #wrap{
+      display:flex;flex-direction:column;align-items:center;justify-content:center;
+      width:100%;height:100%;
+    }
+    #gameCanvas{
+      display:block;
+      touch-action:none;
+      cursor:pointer;
+    }
+    #seo-text{
+      position:absolute;left:-9999px;top:0;width:1px;height:1px;overflow:hidden;
+    }
+  </style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="gameCanvas"></canvas>
+</div>
+
+<div id="seo-text" aria-hidden="true">
+  <h1>Hue Hunt - Free HTML5 Color Matching Game</h1>
+  <p>Hue Hunt is a fast-paced hyper-casual browser game. A color-and-icon prompt appears in the center. Bubbles drift inward — tap to fire a pulse that pops the nearest matching bubble before it reaches the center. Build combos, unlock difficulty, and beat your best score!</p>
+  <h2>Controls</h2>
+  <p>Tap or click anywhere to fire. Press Space or Enter on desktop. Match both the color AND the icon shown in the center prompt.</p>
+  <h2>Accessibility</h2>
+  <p>Each bubble displays both a bold color fill and a distinct icon shape for color-blind friendliness. Supports pointer and keyboard input.</p>
+</div>
+
+<script>
+(function(){
+'use strict';
+
+// ─── Constants ───────────────────────────────────────────────────────────────
+const PALETTE = [
+  {hue:205, name:'BLUE',   hex:'#1e90ff'},
+  {hue:140, name:'GREEN',  hex:'#2ecc71'},
+  {hue:20,  name:'ORANGE', hex:'#ff7f2a'},
+  {hue:320, name:'PINK',   hex:'#ff3eac'},
+  {hue:95,  name:'LIME',   hex:'#aadd00'},
+  {hue:0,   name:'RED',    hex:'#ff3344'},
+];
+const ICONS = ['★','♦','●','▲','■','✿'];
+const ICON_COUNT = ICONS.length;
+const PAL_COUNT  = PALETTE.length;
+
+// ─── Canvas setup ────────────────────────────────────────────────────────────
+const canvas = document.getElementById('gameCanvas');
+const ctx    = canvas.getContext('2d');
+let W, H, DPR;
+
+function resize(){
+  DPR = window.devicePixelRatio || 1;
+  const maxW = Math.min(window.innerWidth,  420);
+  const maxH = Math.min(window.innerHeight, 750);
+  const side = Math.min(maxW, maxH);
+  W = side; H = side;
+  canvas.style.width  = W + 'px';
+  canvas.style.height = H + 'px';
+  canvas.width  = W * DPR;
+  canvas.height = H * DPR;
+  ctx.scale(DPR, DPR);
+}
+window.addEventListener('resize', ()=>{ resize(); });
+resize();
+
+// ─── State ───────────────────────────────────────────────────────────────────
+let state = 'start'; // start | playing | gameover
+let score, best, combo, comboTimer, nextComboDecay;
+let bubbles, particles, shakeTime, shakeAmt;
+let prompt, promptTimer, promptGrace;
+let bgHue, bgHueDrift;
+let spawnTimer, spawnInterval;
+let diffLevel, diffTimer;
+let frameCount;
+let doublePromptActive, doublePromptCount;
+let dangerFlash;
+let challengeScore = 0;
+
+// Parse challenge param
+try{
+  const u = new URL(location.href);
+  challengeScore = parseInt(u.searchParams.get('challenge')) || 0;
+}catch(e){}
+
+// ─── High Score ──────────────────────────────────────────────────────────────
+function loadBest(){ return parseInt(localStorage.getItem('hh_best')||'0'); }
+function saveBest(s){ if(s>loadBest()) localStorage.setItem('hh_best',s); }
+
+// ─── Color helpers ───────────────────────────────────────────────────────────
+function palColor(idx, alpha=1, light=55){
+  return `hsla(${PALETTE[idx].hue},90%,${light}%,${alpha})`;
+}
+function palColorDark(idx){  return palColor(idx,1,35); }
+function palColorGlow(idx){  return palColor(idx,0.5,65); }
+
+// ─── Icon drawing ────────────────────────────────────────────────────────────
+function drawIcon(cx, cy, r, iconIdx, color, shadow){
+  ctx.save();
+  if(shadow){
+    ctx.shadowColor = color;
+    ctx.shadowBlur  = r*0.8;
+  }
+  ctx.fillStyle   = color;
+  ctx.strokeStyle = 'rgba(255,255,255,0.9)';
+  ctx.lineWidth   = r*0.12;
+  ctx.font        = `bold ${Math.round(r*1.5)}px serif`;
+  ctx.textAlign   = 'center';
+  ctx.textBaseline= 'middle';
+  ctx.fillText(ICONS[iconIdx], cx, cy);
+  ctx.restore();
+}
+
+// ─── Bubble class ────────────────────────────────────────────────────────────
+let nextBubbleId = 0;
+class Bubble {
+  constructor(palIdx, iconIdx, x, y, vx, vy, r, shielded){
+    this.id       = nextBubbleId++;
+    this.palIdx   = palIdx;
+    this.iconIdx  = iconIdx;
+    this.x        = x;
+    this.y        = y;
+    this.vx       = vx;
+    this.vy       = vy;
+    this.r        = r;
+    this.shielded = shielded;
+    this.hits     = shielded ? 2 : 1;
+    this.hitFlash = 0;
+    this.birthTime= frameCount;
+    this.scale    = 0.01;
+  }
+  distToCenter(){ return Math.hypot(this.x-W/2, this.y-H/2); }
+  update(){
+    // Drift toward center
+    const cx=W/2, cy=H/2;
+    const dx=cx-this.x, dy=cy-this.y;
+    const d=Math.hypot(dx,dy)||1;
+    this.x += this.vx + dx/d*getSpeed();
+    this.y += this.vy + dy/d*getSpeed();
+    if(this.scale<1) this.scale=Math.min(1,this.scale+0.08);
+    if(this.hitFlash>0) this.hitFlash-=0.05;
+  }
+  draw(){
+    ctx.save();
+    ctx.translate(this.x, this.y);
+    ctx.scale(this.scale, this.scale);
+    const r = this.r;
+    // Glow
+    const grd = ctx.createRadialGradient(0,0,r*0.2,0,0,r*1.1);
+    grd.addColorStop(0, palColor(this.palIdx,0.9,65));
+    grd.addColorStop(1, palColor(this.palIdx,0.1,40));
+    ctx.beginPath(); ctx.arc(0,0,r,0,Math.PI*2);
+    ctx.fillStyle = grd;
+    ctx.fill();
+    // Border
+    ctx.strokeStyle = this.hitFlash>0 ? 'white' : palColor(this.palIdx,0.8,80);
+    ctx.lineWidth = r*0.1;
+    ctx.stroke();
+    // Shield ring
+    if(this.hits===2){
+      ctx.beginPath(); ctx.arc(0,0,r*1.18,0,Math.PI*2);
+      ctx.strokeStyle = 'rgba(255,255,255,0.55)';
+      ctx.lineWidth = r*0.15;
+      ctx.stroke();
+    }
+    // Icon
+    drawIcon(0, 0, r*0.48, this.iconIdx, '#fff', false);
+    ctx.restore();
+  }
+}
+
+// ─── Particle class ──────────────────────────────────────────────────────────
+class Particle {
+  constructor(x,y,palIdx,type){
+    this.x=x; this.y=y; this.palIdx=palIdx; this.type=type;
+    const spd = type==='shard'? (Math.random()*4+2) : (Math.random()*6+3);
+    const ang = Math.random()*Math.PI*2;
+    this.vx=Math.cos(ang)*spd; this.vy=Math.sin(ang)*spd;
+    this.life=1;
+    this.decay= type==='shard'? (0.025+Math.random()*0.02) : (0.04+Math.random()*0.03);
+    this.size = type==='shard'? (3+Math.random()*5) : (2+Math.random()*3);
+    this.rot  = Math.random()*Math.PI*2;
+    this.rspd = (Math.random()-0.5)*0.3;
+  }
+  update(){
+    this.x+=this.vx; this.y+=this.vy;
+    this.vx*=0.94; this.vy*=0.94;
+    this.life-=this.decay;
+    this.rot+=this.rspd;
+  }
+  draw(){
+    ctx.save();
+    ctx.globalAlpha=Math.max(0,this.life);
+    ctx.translate(this.x,this.y);
+    ctx.rotate(this.rot);
+    if(this.type==='shard'){
+      ctx.fillStyle=palColor(this.palIdx,1,65);
+      ctx.fillRect(-this.size/2,-this.size/4,this.size,this.size/2);
+    } else {
+      ctx.fillStyle=`rgba(255,255,255,${this.life})`;
+      ctx.beginPath();ctx.arc(0,0,this.size,0,Math.PI*2);ctx.fill();
+    }
+    ctx.restore();
+  }
+}
+
+// flash rings
+let flashRings = [];
+function spawnFlashRing(x,y,palIdx){
+  flashRings.push({x,y,palIdx,r:0,life:1});
+}
+
+// ─── Difficulty ──────────────────────────────────────────────────────────────
+function getSpeed(){
+  return 0.28 + Math.min(diffLevel*0.06, 1.4);
+}
+function getSpawnInterval(){
+  return Math.max(38, 90 - diffLevel*6);
+}
+function getMaxBubbles(){
+  return Math.min(4 + Math.floor(diffLevel/2), 14);
+}
+function canSpawnShielded(){ return diffLevel >= 5; }
+function canSpawnHeavy()   { return diffLevel >= 3; }
+
+// ─── Init / Reset ────────────────────────────────────────────────────────────
+function initGame(){
+  score          = 0;
+  best           = loadBest();
+  combo          = 0;
+  comboTimer     = 0;
+  bubbles        = [];
+  particles      = [];
+  flashRings     = [];
+  shakeTime      = 0;
+  shakeAmt       = 0;
+  bgHue          = 220;
+  bgHueDrift     = 0.02;
+  spawnTimer     = 0;
+  spawnInterval  = 90;
+  diffLevel      = 0;
+  diffTimer      = 0;
+  frameCount     = 0;
+  doublePromptActive = false;
+  doublePromptCount  = 0;
+  dangerFlash    = 0;
+  nextComboDecay = 0;
+  selectPrompt();
+}
+
+// ─── Prompt selection ────────────────────────────────────────────────────────
+function selectPrompt(){
+  // Prefer a matchable prompt (one that exists among bubbles)
+  if(bubbles.length > 1 && Math.random() < 0.7){
+    const b = bubbles[Math.floor(Math.random()*bubbles.length)];
+    prompt = {palIdx: b.palIdx, iconIdx: b.iconIdx};
+  } else {
+    prompt = {
+      palIdx:  Math.floor(Math.random()*PAL_COUNT),
+      iconIdx: Math.floor(Math.random()*ICON_COUNT),
+    };
+  }
+  promptTimer = 0;
+  promptGrace = 60; // frames before prompt can trigger penalty
+  // Double prompt after score 40
+  if(score >= 40 && !doublePromptActive && Math.random()<0.15){
+    doublePromptActive = true;
+    doublePromptCount  = 0;
+  }
+}
+
+// ─── Spawn bubble ────────────────────────────────────────────────────────────
+function spawnBubble(){
+  if(bubbles.length >= getMaxBubbles()) return;
+  const angle  = Math.random()*Math.PI*2;
+  const margin = 40;
+  const cx=W/2, cy=H/2;
+  const dist   = Math.min(W,H)*0.5 - margin;
+  const x      = cx + Math.cos(angle)*dist;
+  const y      = cy + Math.sin(angle)*dist;
+  const palIdx = Math.floor(Math.random()*PAL_COUNT);
+  const iconIdx= Math.floor(Math.random()*ICON_COUNT);
+  const shielded = canSpawnShielded() && Math.random()<0.15;
+  const heavy    = canSpawnHeavy()    && Math.random()<0.1;
+  const r = heavy ? 30 : (18 + Math.random()*8);
+  // Tiny lateral drift
+  const perp = angle + Math.PI/2;
+  const drift = (Math.random()-0.5)*0.4;
+  const vx = Math.cos(perp)*drift;
+  const vy = Math.sin(perp)*drift;
+  bubbles.push(new Bubble(palIdx,iconIdx,x,y,vx,vy,r,shielded));
+}
+
+// ─── Pop ─────────────────────────────────────────────────────────────────────
+function tryPop(){
+  if(state!=='playing') return;
+  // Find nearest matching bubble
+  let best_b=null, best_d=Infinity;
+  for(const b of bubbles){
+    if(b.palIdx===prompt.palIdx && b.iconIdx===prompt.iconIdx){
+      const d=b.distToCenter();
+      if(d<best_d){ best_d=d; best_b=b; }
+    }
+  }
+  if(best_b){
+    hitBubble(best_b);
+  } else {
+    // Miss
+    combo = 0;
+    score = Math.max(0, score-0);
+    shakeTime=8; shakeAmt=3;
+    // Small red flash
+    flashRings.push({x:W/2,y:H/2,palIdx:5,r:0,life:0.6,miss:true});
+  }
+}
+
+function hitBubble(b){
+  b.hits--;
+  b.hitFlash=1;
+  if(b.hits<=0){
+    // Spawn particles
+    for(let i=0;i<14;i++) particles.push(new Particle(b.x,b.y,b.palIdx,'shard'));
+    for(let i=0;i<8;i++)  particles.push(new Particle(b.x,b.y,b.palIdx,'spark'));
+    spawnFlashRing(b.x,b.y,b.palIdx);
+    // Score + combo
+    combo++;
+    const mult = Math.min(combo, 4);
+    const pts  = 1 * mult;
+    score += pts;
+    if(score > best) best = score;
+    nextComboDecay = frameCount + 90;
+    // Double prompt
+    if(doublePromptActive){
+      doublePromptCount++;
+      if(doublePromptCount>=2){
+        score += 3;
+        doublePromptActive=false;
+        spawnFlashRing(W/2,H/2,1);
+      }
+    }
+    // Remove bubble
+    bubbles = bubbles.filter(x=>x!==b);
+    // Change prompt
+    selectPrompt();
+    // Light shake
+    shakeTime=5; shakeAmt=2;
+  }
+}
+
+// ─── Game over ───────────────────────────────────────────────────────────────
+function triggerGameOver(){
+  state='gameover';
+  saveBest(score);
+  best = loadBest();
+  shakeTime=25; shakeAmt=10;
+  // Explode all bubbles
+  for(const b of bubbles){
+    for(let i=0;i<8;i++) particles.push(new Particle(b.x,b.y,b.palIdx,'shard'));
+  }
+  bubbles=[];
+}
+
+// ─── Draw helpers ────────────────────────────────────────────────────────────
+function drawRoundRect(x,y,w,h,r){
+  ctx.beginPath();
+  ctx.moveTo(x+r,y);
+  ctx.lineTo(x+w-r,y); ctx.arcTo(x+w,y,x+w,y+r,r);
+  ctx.lineTo(x+w,y+h-r); ctx.arcTo(x+w,y+h,x+w-r,y+h,r);
+  ctx.lineTo(x+r,y+h); ctx.arcTo(x,y+h,x,y+h-r,r);
+  ctx.lineTo(x,y+r); ctx.arcTo(x,y,x+r,y,r);
+  ctx.closePath();
+}
+
+function drawBackground(){
+  bgHue += bgHueDrift;
+  const grd=ctx.createRadialGradient(W/2,H/2,0,W/2,H/2,Math.max(W,H)*0.75);
+  grd.addColorStop(0,`hsl(${bgHue},30%,12%)`);
+  grd.addColorStop(1,`hsl(${bgHue+30},40%,6%)`);
+  ctx.fillStyle=grd;
+  ctx.fillRect(0,0,W,H);
+}
+
+function drawDangerVignette(){
+  // Check nearest bubble
+  let nearest=Infinity;
+  for(const b of bubbles) nearest=Math.min(nearest, b.distToCenter()-b.r);
+  const threshold = W*0.25;
+  if(nearest<threshold){
+    const t=1-nearest/threshold;
+    dangerFlash = Math.max(dangerFlash, t);
+    const grd=ctx.createRadialGradient(W/2,H/2,W*0.1,W/2,H/2,W*0.6);
+    grd.addColorStop(0,'transparent');
+    grd.addColorStop(1,`rgba(255,30,30,${dangerFlash*0.35})`);
+    ctx.fillStyle=grd;
+    ctx.fillRect(0,0,W,H);
+  }
+  dangerFlash*=0.95;
+}
+
+function drawCenterPrompt(){
+  const cx=W/2, cy=H/2;
+  const pulse = 1+Math.sin(frameCount*0.08)*0.03;
+  ctx.save();
+  ctx.translate(cx,cy);
+  ctx.scale(pulse,pulse);
+
+  const r=46;
+  // Glow ring
+  ctx.beginPath(); ctx.arc(0,0,r+10,0,Math.PI*2);
+  const grd=ctx.createRadialGradient(0,0,r-5,0,0,r+14);
+  grd.addColorStop(0,palColor(prompt.palIdx,0.4,60));
+  grd.addColorStop(1,'transparent');
+  ctx.fillStyle=grd; ctx.fill();
+
+  // Circle
+  ctx.beginPath(); ctx.arc(0,0,r,0,Math.PI*2);
+  ctx.fillStyle=palColorDark(prompt.palIdx);
+  ctx.fill();
+  ctx.strokeStyle=palColor(prompt.palIdx,0.9,75);
+  ctx.lineWidth=3; ctx.stroke();
+
+  // Shield ring for double prompt
+  if(doublePromptActive){
+    ctx.beginPath(); ctx.arc(0,0,r+6,0,Math.PI*2);
+    ctx.strokeStyle=`rgba(255,220,50,${0.5+Math.sin(frameCount*0.15)*0.3})`;
+    ctx.lineWidth=3; ctx.stroke();
+    ctx.fillStyle='rgba(255,220,50,0.85)';
+    ctx.font=`bold ${Math.round(W*0.025)}px sans-serif`;
+    ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.fillText(`x2 BONUS (${doublePromptCount}/2)`,0,r+22);
+  }
+
+  // Icon
+  drawIcon(0, -4, r*0.48, prompt.iconIdx, '#fff', true);
+
+  ctx.restore();
+
+  // Color name label
+  ctx.save();
+  ctx.font=`bold ${Math.round(W*0.036)}px sans-serif`;
+  ctx.textAlign='center'; ctx.textBaseline='top';
+  ctx.fillStyle=palColor(prompt.palIdx,1,80);
+  ctx.shadowColor=palColor(prompt.palIdx,0.6,60);
+  ctx.shadowBlur=8;
+  ctx.fillText(PALETTE[prompt.palIdx].name, cx, cy+54);
+  ctx.restore();
+}
+
+function drawHUD(){
+  // Score
+  ctx.save();
+  ctx.font=`bold ${Math.round(W*0.075)}px sans-serif`;
+  ctx.textAlign='center'; ctx.textBaseline='top';
+  ctx.fillStyle='rgba(255,255,255,0.92)';
+  ctx.shadowColor='rgba(255,255,255,0.2)';
+  ctx.shadowBlur=10;
+  ctx.fillText(score, W/2, 14);
+  // Best
+  ctx.font=`${Math.round(W*0.032)}px sans-serif`;
+  ctx.fillStyle='rgba(255,255,255,0.5)';
+  ctx.fillText('BEST '+best, W/2, 14+W*0.082);
+  // Combo
+  if(combo>=2){
+    const mt=Math.min(combo,4);
+    ctx.font=`bold ${Math.round(W*0.042)}px sans-serif`;
+    ctx.fillStyle=`hsl(${50+combo*10},100%,65%)`;
+    ctx.shadowColor=`hsl(${50+combo*10},100%,55%)`;
+    ctx.shadowBlur=12;
+    ctx.fillText(`COMBO x${mt}`, W/2, 14+W*0.115);
+  }
+  ctx.restore();
+
+  // Challenge banner
+  if(challengeScore>0){
+    ctx.save();
+    ctx.font=`bold ${Math.round(W*0.032)}px sans-serif`;
+    ctx.textAlign='center'; ctx.textBaseline='bottom';
+    ctx.fillStyle='rgba(255,220,50,0.85)';
+    ctx.fillText(`🏆 Beat ${challengeScore}!`, W/2, H-14);
+    ctx.restore();
+  }
+}
+
+function drawComboDecay(){
+  if(combo<2) return;
+  const left = nextComboDecay - frameCount;
+  if(left<0) return;
+  const frac = Math.min(1, left/90);
+  const bw=W*0.35, bh=4;
+  const bx=(W-bw)/2, by=H-32;
+  ctx.save();
+  ctx.fillStyle='rgba(255,255,255,0.15)';
+  drawRoundRect(bx,by,bw,bh,2); ctx.fill();
+  ctx.fillStyle=`hsl(${50+combo*10},100%,60%)`;
+  drawRoundRect(bx,by,bw*frac,bh,2); ctx.fill();
+  ctx.restore();
+}
+
+function drawFlashRings(){
+  for(let i=flashRings.length-1;i>=0;i--){
+    const fr=flashRings[i];
+    fr.r+=6; fr.life-=fr.miss?0.1:0.055;
+    if(fr.life<=0){ flashRings.splice(i,1); continue; }
+    ctx.save();
+    ctx.globalAlpha=Math.max(0,fr.life);
+    ctx.beginPath(); ctx.arc(fr.x,fr.y,fr.r,0,Math.PI*2);
+    ctx.strokeStyle=fr.miss?'rgba(255,60,60,0.8)':palColor(fr.palIdx,1,70);
+    ctx.lineWidth=4-fr.r*0.04;
+    ctx.stroke();
+    ctx.restore();
+  }
+}
+
+// ─── Screens ─────────────────────────────────────────────────────────────────
+function drawStartScreen(){
+  // Title
+  ctx.save();
+  const pulse=1+Math.sin(frameCount*0.04)*0.015;
+  ctx.translate(W/2,H*0.28);
+  ctx.scale(pulse,pulse);
+  ctx.textAlign='center'; ctx.textBaseline='middle';
+  ctx.font=`bold ${Math.round(W*0.125)}px sans-serif`;
+  ctx.fillStyle='white';
+  ctx.shadowColor='rgba(100,180,255,0.7)';
+  ctx.shadowBlur=30;
+  ctx.fillText('HUE', 0, 0);
+  ctx.shadowColor='rgba(255,120,200,0.7)';
+  ctx.fillText('HUNT', 0, W*0.13);
+  ctx.restore();
+
+  // Subtitle
+  ctx.save();
+  ctx.font=`${Math.round(W*0.04)}px sans-serif`;
+  ctx.textAlign='center'; ctx.textBaseline='middle';
+  ctx.fillStyle='rgba(200,220,255,0.75)';
+  ctx.fillText('Pop the matching bubble!', W/2, H*0.56);
+  ctx.restore();
+
+  // How to
+  drawInstructCard();
+
+  // Tap to start
+  const tapAlpha=0.6+Math.sin(frameCount*0.08)*0.4;
+  ctx.save();
+  ctx.font=`bold ${Math.round(W*0.048)}px sans-serif`;
+  ctx.textAlign='center'; ctx.textBaseline='middle';
+  ctx.fillStyle=`rgba(255,255,255,${tapAlpha})`;
+  ctx.fillText('TAP TO START', W/2, H*0.84);
+  ctx.restore();
+
+  if(challengeScore>0){
+    ctx.save();
+    ctx.font=`bold ${Math.round(W*0.033)}px sans-serif`;
+    ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.fillStyle='rgba(255,220,50,0.85)';
+    ctx.fillText(`🏆 Can you beat ${challengeScore}?`, W/2, H*0.91);
+    ctx.restore();
+  }
+}
+
+function drawInstructCard(){
+  const cw=W*0.76, ch=H*0.18;
+  const cx=(W-cw)/2, cy=H*0.62;
+  ctx.save();
+  ctx.fillStyle='rgba(255,255,255,0.07)';
+  drawRoundRect(cx,cy,cw,ch,14); ctx.fill();
+  ctx.strokeStyle='rgba(255,255,255,0.12)';
+  ctx.lineWidth=1; ctx.stroke();
+  ctx.fillStyle='rgba(200,220,255,0.7)';
+  ctx.font=`${Math.round(W*0.031)}px sans-serif`;
+  ctx.textAlign='center'; ctx.textBaseline='top';
+  const lines=[
+    '① See the color + icon in the center',
+    '② Tap to fire a pulse at it',
+    '③ Build combos — reach center = game over',
+  ];
+  lines.forEach((l,i)=>ctx.fillText(l, W/2, cy+10+i*(ch*0.29)));
+  ctx.restore();
+}
+
+function drawGameoverScreen(){
+  ctx.save();
+  ctx.fillStyle='rgba(0,0,0,0.55)';
+  ctx.fillRect(0,0,W,H);
+  ctx.restore();
+
+  // Card
+  const cw=W*0.82, ch=H*0.5;
+  const cx=(W-cw)/2, cy=(H-ch)/2;
+  ctx.save();
+  ctx.fillStyle='rgba(15,15,35,0.95)';
+  drawRoundRect(cx,cy,cw,ch,22); ctx.fill();
+  ctx.strokeStyle='rgba(255,255,255,0.15)';
+  ctx.lineWidth=2; ctx.stroke();
+  ctx.restore();
+
+  ctx.save();
+  ctx.textAlign='center'; ctx.textBaseline='top';
+  // Game over title
+  ctx.font=`bold ${Math.round(W*0.065)}px sans-serif`;
+  ctx.fillStyle='rgba(255,80,80,0.9)';
+  ctx.shadowColor='rgba(255,50,50,0.5)';
+  ctx.shadowBlur=15;
+  ctx.fillText('GAME OVER', W/2, cy+24);
+
+  // Score
+  ctx.font=`bold ${Math.round(W*0.14)}px sans-serif`;
+  ctx.fillStyle='white';
+  ctx.shadowColor='rgba(100,200,255,0.4)';
+  ctx.shadowBlur=20;
+  ctx.fillText(score, W/2, cy+ch*0.22);
+
+  // Best
+  ctx.font=`${Math.round(W*0.036)}px sans-serif`;
+  ctx.fillStyle='rgba(255,220,100,0.85)';
+  ctx.shadowBlur=0;
+  const newBest = score>=loadBest() && score>0;
+  ctx.fillText(newBest ? '🏆 NEW BEST: '+score : 'BEST: '+best, W/2, cy+ch*0.52);
+
+  if(challengeScore>0){
+    const won=score>challengeScore;
+    ctx.font=`bold ${Math.round(W*0.034)}px sans-serif`;
+    ctx.fillStyle=won?'rgba(80,255,120,0.9)':'rgba(255,180,80,0.9)';
+    ctx.fillText(won?`You beat ${challengeScore}! 🎉`:`Challenge: ${challengeScore} (${score<challengeScore?score-challengeScore:'+'+( score-challengeScore)})`, W/2, cy+ch*0.62);
+  }
+
+  // Tap retry
+  const tapAlpha=0.65+Math.sin(frameCount*0.09)*0.35;
+  ctx.font=`bold ${Math.round(W*0.045)}px sans-serif`;
+  ctx.fillStyle=`rgba(255,255,255,${tapAlpha})`;
+  ctx.fillText('TAP TO RETRY', W/2, cy+ch*0.73);
+
+  // Share button hint
+  ctx.font=`${Math.round(W*0.03)}px sans-serif`;
+  ctx.fillStyle='rgba(150,200,255,0.7)';
+  ctx.fillText('Tap score to share', W/2, cy+ch*0.88);
+
+  ctx.restore();
+}
+
+// ─── Share ────────────────────────────────────────────────────────────────────
+function shareScore(){
+  const url=`https://balinti.github.io/hue-hunt/?challenge=${score}`;
+  const text=`I scored ${score} in Hue Hunt! Can you beat me? 🎯`;
+  if(navigator.share){
+    navigator.share({title:'Hue Hunt',text,url}).catch(()=>{});
+  } else {
+    try{ navigator.clipboard.writeText(`${text}\n${url}`); }catch(e){}
+    // Flash "copied"
+    flashRings.push({x:W/2,y:H*0.82,palIdx:1,r:0,life:1});
+  }
+}
+
+// ─── Main loop ───────────────────────────────────────────────────────────────
+let lastT=0;
+function loop(ts){
+  requestAnimationFrame(loop);
+  frameCount++;
+
+  // Screen shake
+  let ox=0, oy=0;
+  if(shakeTime>0){
+    shakeTime--;
+    ox=(Math.random()-0.5)*shakeAmt*2;
+    oy=(Math.random()-0.5)*shakeAmt*2;
+    shakeAmt*=0.9;
+  }
+  ctx.save();
+  ctx.translate(ox,oy);
+
+  drawBackground();
+
+  if(state==='start'){
+    // Draw some preview bubbles slowly orbiting
+    drawStartScreen();
+  } else if(state==='playing'){
+    // Difficulty ramp
+    diffTimer++;
+    if(diffTimer>=300){
+      diffTimer=0;
+      diffLevel++;
+      spawnInterval=getSpawnInterval();
+    }
+    // Spawn
+    spawnTimer++;
+    if(spawnTimer>=spawnInterval){ spawnTimer=0; spawnBubble(); }
+    // Combo decay
+    if(combo>0 && frameCount>nextComboDecay){ combo=0; }
+    // Update + check bubbles
+    for(let i=bubbles.length-1;i>=0;i--){
+      const b=bubbles[i];
+      b.update();
+      if(b.distToCenter()<b.r*b.scale+22){ triggerGameOver(); break; }
+    }
+    // Particles
+    for(let i=particles.length-1;i>=0;i--){
+      particles[i].update();
+      if(particles[i].life<=0) particles.splice(i,1);
+    }
+    drawDangerVignette();
+    for(const b of bubbles) b.draw();
+    drawFlashRings();
+    for(const p of particles) p.draw();
+    drawCenterPrompt();
+    drawHUD();
+    drawComboDecay();
+  } else if(state==='gameover'){
+    // Still draw particles
+    for(let i=particles.length-1;i>=0;i--){
+      particles[i].update();
+      if(particles[i].life<=0) particles.splice(i,1);
+    }
+    for(const p of particles) p.draw();
+    drawFlashRings();
+    drawGameoverScreen();
+  }
+
+  ctx.restore();
+}
+
+// ─── Input ───────────────────────────────────────────────────────────────────
+let lastTapT=0;
+function onInput(e){
+  const now=Date.now();
+  if(now-lastTapT<80) return; // debounce
+  lastTapT=now;
+
+  if(state==='start'){
+    state='playing';
+    initGame();
+  } else if(state==='playing'){
+    // Check if tapped near score area on gameover — share
+    tryPop();
+  } else if(state==='gameover'){
+    // Check if tapped on score text (center-ish)
+    let clientX=W/2, clientY=H/2;
+    if(e && (e.clientX!==undefined)){
+      const rect=canvas.getBoundingClientRect();
+      clientX=(e.clientX-rect.left)*(W/rect.width);
+      clientY=(e.clientY-rect.top)*(H/rect.height);
+    }
+    // Score area roughly H*0.35 to H*0.55
+    if(clientY>H*0.35 && clientY<H*0.55){
+      shareScore();
+      return;
+    }
+    state='playing';
+    initGame();
+  }
+}
+
+canvas.addEventListener('pointerdown', onInput);
+window.addEventListener('keydown', e=>{
+  if(e.code==='Space'||e.code==='Enter') onInput(null);
+});
+
+// ─── Boot ─────────────────────────────────────────────────────────────────────
+best = loadBest();
+score = 0; combo = 0; diffLevel = 0; frameCount = 0;
+bubbles=[]; particles=[]; flashRings=[];
+bgHue=220;
+prompt = {palIdx:0, iconIdx:0};
+doublePromptActive=false; doublePromptCount=0;
+dangerFlash=0; shakeTime=0; shakeAmt=0;
+spawnTimer=0; nextComboDecay=0;
+
+requestAnimationFrame(loop);
+
+})();
+</script>
+</body>
+</html>
